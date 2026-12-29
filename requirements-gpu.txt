@@ -1,0 +1,6 @@
+-r requirements.txt
+vllm==0.11.2
+nvidia-ml-py==13.580.82
+# Keep the OpenAI protocol and HTTP server deps in the vLLM 0.11 release era.
+openai==2.8.1
+fastapi==0.121.3
