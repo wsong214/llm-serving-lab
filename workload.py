@@ -1,7 +1,7 @@
 """Workload generation and streaming measurements for the vLLM completions API."""
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import random
 from time import perf_counter
@@ -85,6 +85,34 @@ def make_workloads(count, rate, seed, pool):
         )
         offset += arrivals.expovariate(rate)
     return {"short_only": short_only, "mixed": mixed}
+
+
+BURST_WORKLOADS = ("long_spread", "long_burst")
+
+
+def make_burst_workloads(mixed):
+    """Move the same prompts through fixed arrival slots in blocks of 50 arrivals."""
+    prompts = {kind: [r for r in mixed if r.kind == kind] for kind in ("short", "long")}
+    if len(prompts["long"]) < 2 or len(prompts["long"]) * 10 != len(mixed):
+        raise ValueError("Burst comparison requires at least 20 requests with a 90/10 mix")
+
+    spread = {start + 5 for start in range(0, len(mixed), 10)}
+    burst = set()
+    for start in range(0, len(mixed), 50):
+        size = min(50, len(mixed) - start)
+        count = size // 10
+        center = start + (size - count) // 2
+        burst.update(range(center, center + count))
+
+    result = {}
+    for name, long_slots in zip(BURST_WORKLOADS, (spread, burst), strict=True):
+        short_prompts, long_prompts = iter(prompts["short"]), iter(prompts["long"])
+        result[name] = [
+            replace(next(long_prompts if index in long_slots else short_prompts),
+                    index=slot.index, offset_s=slot.offset_s)
+            for index, slot in enumerate(mixed)
+        ]
+    return result
 
 
 async def token_pool(client):

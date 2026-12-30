@@ -22,7 +22,8 @@ from time import perf_counter
 import httpx
 
 from workload import (
-    LONG, MODEL, REVISION, SHORT, Request, make_prompt, make_workloads, probe, replay, token_pool,
+    BURST_WORKLOADS, LONG, MODEL, REVISION, SHORT, Request, make_burst_workloads,
+    make_prompt, make_workloads, probe, replay, token_pool,
 )
 
 
@@ -336,9 +337,13 @@ async def run_case(case, rows, args, gpu, executable, flags, baseline_mode=None)
             for repeat in range(1, args.repeats + 1):
                 repeat_rows = {r["workload"]: r for r in targets if r["repeat"] == repeat}
                 seed = args.seed + repeat - 1
-                order = ("short_only", "mixed") if repeat % 2 else ("mixed", "short_only")
+                order = ("short_only", "mixed", *BURST_WORKLOADS)
+                if repeat % 2 == 0:
+                    order = order[::-1]
                 bulk = [name for name in order if name in repeat_rows]
                 workloads = make_workloads(args.requests, args.rate, seed, pool) if bulk else {}
+                if any(name in BURST_WORKLOADS for name in bulk):
+                    workloads.update(make_burst_workloads(workloads["mixed"]))
                 for name in bulk:
                     async with gpu.sample() as memory:
                         start, traces = await replay(client, workloads[name])
@@ -399,7 +404,7 @@ def parse_args():
     parser.add_argument("--rate", type=float, default=24, help="mean offered requests/sec")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--probe-trials", type=int, default=12, help="paired trials per repeat")
-    parser.add_argument("--workloads", choices=WORKLOADS, nargs="+", default=WORKLOADS)
+    parser.add_argument("--workloads", choices=(*WORKLOADS, *BURST_WORKLOADS), nargs="+", default=WORKLOADS)
     parser.add_argument("--chunked-budgets", nargs="+", type=int, default=[8192, 1024],
                         help="batched-token budgets to test with chunked prefill (default: 8192 1024)")
     parser.add_argument("--seed", type=int, default=2026)
@@ -412,6 +417,8 @@ def parse_args():
         parser.error("--rate, --repeats and --probe-trials must be positive")
     if not (0 < args.gpu_utilization <= 1 and math.isfinite(args.startup_timeout) and args.startup_timeout > 0):
         parser.error("use 0 < --gpu-utilization <= 1 and a positive startup timeout")
+    if any(name in BURST_WORKLOADS for name in args.workloads) and args.requests < 20:
+        parser.error("Burst workloads require at least 20 requests")
     if len(set(args.workloads)) != len(args.workloads):
         parser.error("--workloads must not contain duplicates")
     if min(args.chunked_budgets) < BASELINE.seqs or len(set(args.chunked_budgets)) != len(args.chunked_budgets):

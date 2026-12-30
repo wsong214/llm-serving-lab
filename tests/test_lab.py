@@ -234,3 +234,35 @@ def test_replay_dispatches_second_request_while_first_is_pending():
     assert not first.error and not second.error
     assert start <= first.sent_s < second.sent_s < first.done_s
     assert second.scheduled_s == start + .01
+
+
+def test_burst_workloads_preserve_prompts_and_arrivals():
+    from collections import Counter
+    from workload import make_burst_workloads
+
+    mixed = make_workloads(70, 12, 2026, range(100, 500))["mixed"]
+    spread, burst = make_burst_workloads(mixed).values()
+    for variant in (spread, burst):
+        assert [(r.index, r.offset_s) for r in variant] == [(r.index, r.offset_s) for r in mixed]
+        assert Counter((tuple(r.prompt), r.output_tokens) for r in variant) == Counter(
+            (tuple(r.prompt), r.output_tokens) for r in mixed
+        )
+    assert [r.index for r in spread if r.kind == "long"] == [5, 15, 25, 35, 45, 55, 65]
+    assert [r.index for r in burst if r.kind == "long"] == [22, 23, 24, 25, 26, 59, 60]
+
+
+def test_goodput_requires_both_targets_and_shares_run_duration():
+    from goodput_analysis import goodput_rows
+
+    traces = []
+    for index, (kind, first, gap) in enumerate((
+        ("short", 0.2, 0.01), ("short", 0.2, 0.05), ("long", 1.6, 0.01), ("long", 2.1, 0.01),
+    )):
+        events = [(first + i * gap, 1) for i in range(OUTPUT)]
+        traces.append(Trace(index, kind, 0, 0, 4, events, SHORT if kind == "short" else LONG, OUTPUT))
+    rows = {r["request_class"]: r for r in goodput_rows(traces) if r["profile"] == "interactive"}
+    assert set(rows) == {"short", "long"}
+    for row in rows.values():
+        assert row["passing"] == 1
+        assert row["attainment"] == 0.5
+        assert row["goodput_req_s"] == 0.25

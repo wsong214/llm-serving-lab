@@ -10,7 +10,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 ROOT = Path(__file__).resolve().parent
 SOURCES = (
     "benchmark.py", "workload.py", "plot_results.py", "trace_analysis.py", "sweep_analysis.py",
-    "requirements.txt", "requirements-gpu.txt",
+    "goodput_analysis.py", "requirements.txt", "requirements-gpu.txt",
 )
 
 
@@ -143,9 +143,33 @@ for filename in ("decode_timeline.png", "decode_gap_distribution.png"):
     display(Image(filename=str(analysis_out / filename)))
 """)
     markdown("""
+### Goodput from the follow-up traces
+
+Enable the cell below and upload `follow-up-sweeps.zip` from the GitHub release. Each request passes when both time to first token and mean time per output token meet its class's target. The three target profiles are illustrative. Goodput divides the passing count by the full replay duration, including drain. The CSV also shows the fraction passing within each class. The figure shows medians across repeats for mixed-load runs.
+""")
+    code("""
+# @title Analyze follow-up goodput by request class
+RUN_GOODPUT = False  # @param {type:"boolean"}
+if RUN_GOODPUT:
+    from google.colab import files
+    from goodput_analysis import analyze_goodput
+
+    archive = Path("/content/follow-up-sweeps.zip")
+    if not archive.is_file():
+        uploaded = files.upload()
+        if archive.name not in uploaded:
+            raise ValueError(f"Upload {archive.name} from the release")
+        archive.write_bytes(uploaded[archive.name])
+    goodput = analyze_goodput(archive, analysis_out)
+    print(f"Wrote {len(goodput)} class and target rows to goodput.csv")
+    display(Image(filename=str(analysis_out / "goodput.png")))
+""")
+    markdown("""
 ## 4. Run a fresh experiment on one T4
 
 Enable only the jobs you want. A smoke replay runs first. The **load sweep** holds the scheduler settings fixed and replays both workloads at 8, 12, and 24 requests/sec. It runs 16,200 bulk requests at the defaults. The **budget sweep** holds the mixed workload at one rate and compares the off control with four chunked budgets. Use the load plot to choose a rate near the start of substantial backlog. The starting value is 12 requests/sec.
+
+The **matched burst** experiment compares evenly spread and clustered long prompts at 12 requests/sec with chunking off at 8,192 and on at 1,024. Both patterns replay the same prompt multiset at identical scheduled times. In each 50-arrival block, five long prompts are either spaced ten slots apart or placed consecutively near the middle. The order of spread and burst alternates by repeat.
 
 The bulk sweeps omit the separate probe runs. Enable **reference replay** to rerun the original matrix with paired probes. All runs use the same seeds, one server at a time, and a fixed order of server settings. Each repeat alternates the order of the bulk workloads. Timing excludes server startup and warm-up.
 
@@ -155,6 +179,8 @@ Run the setup cell at the top after changing the runtime. Rerun the settings and
 # @title Pick the GPU jobs to run
 RUN_LOAD_SWEEP = False  # @param {type:"boolean"}
 RUN_BUDGET_SWEEP = False  # @param {type:"boolean"}
+RUN_BURST_SWEEP = False  # @param {type:"boolean"}
+BURST_RATE = 12  # @param {type:"number"}
 RUN_REFERENCE_REPLAY = False  # @param {type:"boolean"}
 REQUESTS = 300  # @param {type:"integer"}
 REPEATS = 3  # @param {type:"integer"}
@@ -165,9 +191,9 @@ PREFILL_BUDGETS = (8192, 4096, 2048, 1024)
 """)
     code("""
 # @title Install the pinned GPU environment and run the smoke test
-from sweep_analysis import summarize_budgets, summarize_load
+from sweep_analysis import summarize_budgets, summarize_bursts, summarize_load
 
-gpu_jobs = RUN_LOAD_SWEEP or RUN_BUDGET_SWEEP or RUN_REFERENCE_REPLAY
+gpu_jobs = RUN_LOAD_SWEEP or RUN_BUDGET_SWEEP or RUN_REFERENCE_REPLAY or RUN_BURST_SWEEP
 smoke_passed = False
 
 def new_run(stage):
@@ -244,6 +270,20 @@ if RUN_BUDGET_SWEEP:
               "--workloads", "mixed", "--chunked-budgets", *PREFILL_BUDGETS)
     summarize_budgets(budget_run, PREFILL_BUDGETS, sweep_out)
     display(Image(filename=str(sweep_out / "budget_sweep.png")))
+""")
+    code("""
+# @title Compare matched spread and burst workloads
+if RUN_BURST_SWEEP:
+    if not smoke_passed:
+        raise RuntimeError("Run the GPU setup and smoke test first")
+    burst_run = new_run(f"burst-{BURST_RATE:g}rps")
+    benchmark(burst_run, "--rate", BURST_RATE, "--requests", REQUESTS, "--repeats", REPEATS,
+              "--workloads", "long_spread", "long_burst", "--chunked-budgets", 1024)
+    changes = summarize_bursts(burst_run, burst_run)
+    for case in ("baseline", "chunked_1024"):
+        deltas = [row["short_ttft_p99_ms_burst_minus_spread"] for row in changes if row["case"] == case]
+        print(f"{case}: median burst-minus-spread short p99 TTFT {median(deltas):+.0f} ms")
+    print(f"Paired results saved in {burst_run.name}/burst_paired_changes.csv")
 """)
     code("""
 # @title Optionally replay the original 24 requests/sec experiment with probes

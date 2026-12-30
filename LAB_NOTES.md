@@ -38,6 +38,29 @@ The 1,024-token setting gave the best median short and long latency in this swee
 
 For each probe, I ran the same short prompt alone and with a 4K request dispatched immediately after its first token. I compared the largest of the first 32 gaps between token-bearing events. In the follow-up reference replay, the median repeat-level max gap with the long neighbor fell from **222 ms to 66 ms** when I switched from the off control to the 1,024-token budget. The original run showed **199 ms to 61 ms**. The trace shows a plateau after the short request had already begun generating, which helps separate that pause from waiting for the first token. The long request’s dispatch-to-first-token window also includes transport and queueing, so the evidence is for a client-visible pause. [Decode timeline](results/trace-analysis/decode_timeline.png) · [Paired gap distribution](results/trace-analysis/decode_gap_distribution.png)
 
-## What I would test next
+## How many requests met both latency targets?
 
-I’d add a couple of rates between 8 and 12 requests/sec and rotate the order in which I start the scheduler settings. I used synthetic prompts, three repeats, one model, and one GPU. A p99 from 270 short requests can move with a few slow requests, and fixed startup order leaves room for session drift. The result I’m most confident in is that the 1,024-token budget made the decode pauses shorter in both reference runs and helped the short-request tail most clearly under heavier mixed load.
+I reused the archived load, budget, and reference traces to measure goodput for short and long requests separately. The interactive profile sets TTFT limits of 1,000 ms for short requests and 2,000 ms for long requests, with a 40 ms mean time per output token limit for both. Goodput counts requests that meet both limits and divides by the full replay duration, including drain. These limits are illustrative, and the CSV includes tighter and more relaxed profiles.
+
+| Mixed load, requests/sec | Short goodput, off → 1,024 | Long goodput, off → 1,024 |
+|---:|---:|---:|
+| 8 | 5.95 → 6.70 | 0.60 → 0.74 |
+| 12 | 3.47 → 6.78 | 0.50 → 0.82 |
+| 24 | 1.47 → 0.76 | 0.19 → 0.21 |
+
+These are median passing requests/sec across three repeats. At 24 requests/sec, the 1,024-token setting improved short p99 TTFT and output tokens/sec, yet fewer short requests per second met both interactive limits. I’d use the joint target to judge how much of the completed work was useful to an interactive client. [Goodput figure](results/goodput.png) · [Per-repeat CSV](results/goodput.csv)
+
+## What changed when long prompts arrived in bursts?
+
+I switched to Modal for these runs. Each spread–burst pair used the same 300 prompts and scheduled arrivals at 12 requests/sec, with the same 90/10 mix. In blocks of 50 arrivals, I either spaced the five long prompts ten slots apart or placed them consecutively near the middle. I repeated each pair across three seeds. Each Modal session completed all 12 replays and 3,600 requests with zero request errors.
+
+| Modal session and configuration | Short p99 TTFT, spread → burst | Burst short p99 end to end | Burst p95 largest short token gap | Burst peak awaiting first token |
+|---|---:|---:|---:|---:|
+| 8,192 control session, chunking off | 193 → 393 ms | 2,005 ms | 212 ms | 10 |
+| 8,192 control session, chunking on | 198 → 676 ms | 1,976 ms | 352 ms | 14 |
+| 1,024 session, chunking off at 8,192 | 188 → 375 ms | 1,958 ms | 202 ms | 10 |
+| 1,024 session, chunking on at 1,024 | 224 → 753 ms | 1,874 ms | 55 ms | 14 |
+
+The table shows medians across repeats. Clustering worsened short p99 TTFT in every paired replay. In the same-session 8,192-token control, enabling chunking added 198–286 ms to short p99 TTFT under bursts and increased the streaming gap in every repeat. Short p99 end-to-end latency still fell by 13–131 ms. That distinction mattered here because first-token latency and the rest of the response moved in different directions.
+
+The 1,024-token configuration had the smallest observed streaming gaps and the slowest short p99 first token under bursts. The two chunked budgets ran in different sessions, each with its own off control, so I treat their comparison as evidence consistent with a budget effect. The gap is client-observed, and peak awaiting first token counts requests from dispatch through first token. I did not record individual GPU scheduler steps. The results apply to these three seeds, a synthetic workload, and one model on a T4. [Modal trace archives](https://github.com/wsong214/llm-serving-lab/releases/tag/v1.1.0)

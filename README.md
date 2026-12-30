@@ -14,6 +14,10 @@ I used [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct
 
 These are medians across three repeats. The smaller budget helped both short-request tails across all three repeats at 12 and 24 requests/sec in the load sweep. At 8, its TTFT effect was mixed and the end-to-end tail improved in all three repeats. In the 24 requests/sec reference replay, it reduced the median maximum decode gap with a long neighbor from 222 ms to 66 ms. The separate budget sweep describes the variation at 12 requests/sec and compares the intermediate settings. [Lab notes](LAB_NOTES.md) · [Load sweep](results/load_sweep.png) · [Budget sweep](results/budget_sweep.png)
 
+In the goodput analysis, a request counts only if it meets both its first-token and mean output-token latency targets. Under the illustrative interactive targets at 12 requests/sec, the 1,024-token configuration raised median short-request goodput from **3.47 to 6.78 requests/sec** and long-request goodput from **0.50 to 0.82 requests/sec**. At 24 requests/sec, short-request goodput fell from **1.47 to 0.76 requests/sec** even as short p99 TTFT improved. [Goodput figure](results/goodput.png) · [Per-repeat CSV](results/goodput.csv)
+
+I then held the arrival times and prompt mix fixed and moved the long prompts into bursts at 12 requests/sec. Throughput stayed near 727–729 output tokens/sec, but short requests waited longer for their first token. In the same-session 8,192-token control, turning chunking on raised burst short p99 TTFT from **393 to 676 ms** and the p95 of each short request’s largest token gap from **212 to 352 ms**. The earlier 1,024-token run had a much smaller gap, **55 ms**, and a slower p99 first token, **753 ms**. The two Modal runs used separate T4 sessions. [Lab notes](LAB_NOTES.md#what-changed-when-long-prompts-arrived-in-bursts) · [Raw traces](https://github.com/wsong214/llm-serving-lab/releases/tag/v1.1.0)
+
 ## Run in Google Colab
 
 1. Open [Google Colab](https://colab.research.google.com/) and upload [LLM Serving Lab Colab.ipynb](LLM%20Serving%20Lab%20Colab.ipynb). Run the setup and analysis cells on a CPU runtime. Download `llm-serving-lab-colab.zip` from the [release assets](https://github.com/wsong214/llm-serving-lab/releases/tag/v1.0.0) and upload it when prompted.
@@ -100,3 +104,52 @@ PY
 ```
 
 The regenerated CSVs and plots appear in `reproduced/`. The summarizer checks the recorded run matrix, request counts, completion status, and settings and computes drain time from the raw traces. The original run's release archive supports the notebook's detailed token-event audit.
+
+### Goodput and matched bursts
+
+[Goodput results](results/goodput.csv) and the [goodput figure](results/goodput.png) use the archived follow-up traces. Run `python goodput_analysis.py follow-up-sweeps.zip --out reproduced` to regenerate them on a CPU, or enable the goodput cell in Colab and upload the archive. The CSV reports short and long requests separately across three illustrative target profiles. A request passes when both TTFT and mean time per output token are within target. Mean time per output token is the time from the first to the last streamed output token divided by the number of generated tokens minus one. Goodput divides passing requests by the whole replay duration, including drain. The within-class attainment column helps compare the two classes despite their different shares of the workload.
+
+On a Colab T4, enable `RUN_BURST_SWEEP` in section 4, run the GPU setup and smoke test, and run **Compare matched spread and burst workloads**. The defaults use three repeats of 300 requests at 12 requests/sec. Both patterns keep the same arrival times and prompts. In each block of 50 arrivals, the five long prompts are either spaced ten slots apart or grouped consecutively. The notebook compares chunking off at 8,192 tokens with chunking on at 1,024 and exports per-run metrics and paired burst-minus-spread differences. The backlog metric counts dispatched requests still awaiting their first token at the client.
+
+## Run the matched burst experiment on Modal
+
+With Modal configured and a Modal Secret named `huggingface-secret`, run:
+
+```bash
+modal run modal_burst.py
+```
+
+The script requests one T4 and runs three repeats of 300 requests at 12 requests/sec. It saves `modal-burst-results.zip` locally with request traces, effective server settings, logs, and `burst_paired_changes.csv`. The image includes the CUDA compiler and pinned benchmark requirements so FlashInfer can compile kernels at server startup. The `huggingface-secret` secret is attached to the container using its existing environment variables.
+
+To use a different size or output path:
+
+```bash
+modal run modal_burst.py --requests 300 --repeats 3 --rate 12 --output burst-run-2.zip
+```
+
+For the fixed-budget comparison of chunking off and on at 8,192 tokens:
+
+```bash
+modal run modal_burst.py --chunked-budget 8192 --output modal-burst-results-8k.zip
+```
+
+Use a fresh output filename for each run. The script saves completed artifacts when the benchmark reports an error. Modal logs show image setup and benchmark progress.
+
+### Reproduce the Modal burst summaries
+
+Download the two Modal trace archives from the [v1.1.0 release](https://github.com/wsong214/llm-serving-lab/releases/tag/v1.1.0) and extract them to separate directories. Both contain a `burst/` run folder. With the CPU requirements installed, regenerate the per-repeat CSV and the paired burst-minus-spread CSV for each archive.
+
+```bash
+unzip modal-burst-1024-traces.zip -d reproduced/modal-1024
+unzip modal-burst-8192-traces.zip -d reproduced/modal-8192
+python - <<'PY'
+from pathlib import Path
+from sweep_analysis import summarize_bursts
+
+for budget in (1024, 8192):
+    root = Path("reproduced") / f"modal-{budget}"
+    summarize_bursts(root / "burst", root, chunked_budget=budget)
+PY
+```
+
+The archives include request and memory traces, recorded scheduler settings, and CSVs. They use anonymized session labels and omit startup logs and machine-local output paths.

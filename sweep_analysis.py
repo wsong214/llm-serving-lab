@@ -5,6 +5,7 @@ import json
 from collections import defaultdict
 from statistics import median
 
+from workload import BURST_WORKLOADS
 from trace_analysis import CASES, COLORS, LABELS, Trace, drain_time, json_lines, plt, save_figure, write_rows
 
 
@@ -30,7 +31,7 @@ def load_sweep(runs, workloads, cases):
             case, workload, repeat = (row[key] for key in ("case", "workload", "repeat"))
             total = args["requests"]
             expected_chunked = case != "baseline"
-            expected_long = total // 10 if workload == "mixed" else 0
+            expected_long = total // 10 if workload in ("mixed", *BURST_WORKLOADS) else 0
             if (row["status"] != "measured" or row["chunked_effective"] != str(expected_chunked)
                     or row["errors"] != "0" or int(row["requests"]) != total
                     or int(row["long_requests"]) != expected_long
@@ -118,3 +119,42 @@ def summarize_budgets(run, budgets, destination):
     rows = load_sweep([run], ("mixed",), ("baseline", *(f"chunked_{budget}" for budget in budgets)))
     write_rows(destination / "budget_sweep_results.csv", rows)
     plot_budget_sweep(rows, destination)
+
+
+def summarize_bursts(run, destination, *, chunked_budget=1024):
+    """Check pairing and compare burst minus spread within each setting and seed."""
+    rows = load_sweep([run], BURST_WORKLOADS, ("baseline", f"chunked_{chunked_budget}"))
+    pairs = defaultdict(dict)
+    schedules = {}
+    for row in rows:
+        stem = ".".join(row[field] for field in ("case", "workload", "repeat"))
+        traces = [Trace(**d) for d in json_lines((run / f"{stem}.jsonl").read_text())]
+        start = traces[0].scheduled_s
+        offsets = [round(t.scheduled_s - start, 6) for t in traces]
+        expected = schedules.setdefault(row["repeat"], offsets)
+        if any(abs(a - b) > 2e-6 for a, b in zip(offsets, expected, strict=True)):
+            raise ValueError(f"{stem}: scheduled arrivals differ across the matched runs")
+
+        # This counts client-observed requests awaiting their first token.
+        events = [(t.sent_s, 1) for t in traces] + [(t.token_events[0][0], -1) for t in traces]
+        waiting = peak = 0
+        for _, delta in sorted(events, key=lambda event: (event[0], -event[1])):
+            waiting += delta
+            peak = max(peak, waiting)
+        row["peak_awaiting_first_token"] = peak
+        pairs[row["case"], row["repeat"], row["seed"]][row["workload"]] = row
+
+    metrics = ("short_ttft_p99_ms", "short_e2e_p99_ms", "long_ttft_p95_ms", "output_tok_s",
+               "drain_after_last_arrival_s", "peak_awaiting_first_token")
+    changes = []
+    for (case, repeat, seed), pair in pairs.items():
+        spread, burst = (pair[name] for name in BURST_WORKLOADS)
+        changes.append({
+            "case": case, "repeat": repeat, "seed": seed,
+            **{f"{metric}_burst_minus_spread": float(burst[metric]) - float(spread[metric])
+               for metric in metrics},
+        })
+    destination.mkdir(parents=True, exist_ok=True)
+    write_rows(destination / "burst_results.csv", rows)
+    write_rows(destination / "burst_paired_changes.csv", changes)
+    return changes
