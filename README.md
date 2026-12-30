@@ -76,3 +76,27 @@ The [reference replay CSV](results/results.csv) and these two plots are from the
 python -m pip install -r requirements-test.txt
 python -m pytest -q
 ```
+
+## Reproduce the published follow-up analysis
+
+Download [follow-up-sweeps.zip](https://github.com/wsong214/llm-serving-lab/releases/download/v1.0.0/follow-up-sweeps.zip) from the release and extract it in the repository root. The archive contains the raw request and memory traces, effective scheduler settings, run metadata, and per-run result CSVs for the load sweep, budget sweep, reference replay, and successful smoke run. The GPU UUID has been replaced with a shared session label and machine-local output paths have been removed from the metadata.
+
+Install the CPU dependencies and regenerate the sweep summaries and figures from the extracted run folders.
+
+```bash
+python -m pip install -r requirements.txt
+python - <<'PY'
+from pathlib import Path
+from sweep_analysis import summarize_budgets, summarize_load
+
+sweeps = Path("sweeps")
+output = Path("reproduced")
+output.mkdir(exist_ok=True)
+load_runs = [next(sweeps.glob(f"load-{rate}rps-*")) for rate in (8, 12, 24)]
+budget_run = next(sweeps.glob("budget-12rps-*"))
+summarize_load(load_runs, output)
+summarize_budgets(budget_run, (8192, 4096, 2048, 1024), output)
+PY
+```
+
+The regenerated CSVs and plots appear in `reproduced/`. The summarizer checks the recorded run matrix, request counts, completion status, and settings and computes drain time from the raw traces. The original run's release archive supports the notebook's detailed token-event audit.
